@@ -11,4 +11,6 @@ const jobRoleSchema = new mongoose.Schema(
     }
 );
 
+jobRoleSchema.index({ job_name: 1 }, { unique: true, collation: { locale: "en", strength: 2 } });
+
 module.exports = mongoose.model("JobRole", jobRoleSchema);

@@ -11,4 +11,6 @@ const techSkillSchema = new mongoose.Schema(
     }
 );
 
+techSkillSchema.index({ skill_name: 1 }, { unique: true, collation: { locale: "en", strength: 2 } });
+
 module.exports = mongoose.model("TechSkill", techSkillSchema);
