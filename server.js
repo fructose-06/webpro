@@ -5,6 +5,7 @@ const path = require("path");
 const { Pool } = require("pg");
 const mongoose = require("mongoose");
 const InternshipReview = require("./models/review");
+const reviewRoutes = require("./routes/reviewRoutes");
 const { argon2, randomBytes, timingSafeEqual } = require("node:crypto");
 const { promisify } = require("node:util");
 const deriveKey = promisify(argon2);
@@ -95,8 +96,9 @@ app.post("/api/auth/register", async (req, res) => {
     if (!Number.isInteger(admissionYear) || admissionYear < 2503 ||
         admissionYear > new Date().getFullYear() + 543 ||
         !/^[^\s@]+@[^\s@]+$/.test(address) || address.length > 100 ||
-        typeof password !== "string" || !password.length || password.length > 1024) {
-        return res.status(400).json({ message: "กรุณาตรวจรหัสนักศึกษา ปีที่เข้า อีเมล และรหัสผ่าน" });
+        typeof password !== "string" || password.length < 8 || password.length > 1024 ||
+        !/[a-z]/i.test(password) || !/[0-9]/.test(password)) {
+        return res.status(400).json({ message: "กรุณาตรวจรหัสนักศึกษา ปีที่เข้า อีเมล และรหัสผ่าน (อย่างน้อย 8 ตัวอักษร มีทั้งตัวอักษรและตัวเลข)" });
     }
 
     try {
@@ -115,8 +117,9 @@ app.post("/api/auth/register", async (req, res) => {
     }
 });
 
-// เก็บสถานะการเข้าสู่ระบบเฉพาะช่วงที่เซิร์ฟเวอร์ทำงาน
+// เก็บสถานะการเข้าสู่ระบบและ OTP ชั่วคราวเฉพาะช่วงที่เซิร์ฟเวอร์ทำงาน
 const sessions = new Map();
+const otps = new Map();
 const sessionLimitMs = 24 * 60 * 60 * 1000;
 function sessionKey(req) {
     return /(?:^|; *)internsight_sid=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie || "")?.[1];
@@ -132,8 +135,12 @@ app.use(express.static(path.join(__dirname, "private"), { cacheControl: false, i
 app.use(express.static(path.join(__dirname, "public"))); // ให้เปิดไฟล์ HTML ในโฟลเดอร์ public ได้
 
 setInterval(() => {
+    const now = Date.now();
     for (const [key, session] of sessions) {
-        if (session.until <= Date.now()) sessions.delete(key);
+        if (session.until <= now) sessions.delete(key);
+    }
+    for (const [uid, otpEntry] of otps) {
+        if (otpEntry.expires <= now) otps.delete(uid);
     }
 }, 60000).unref();
 
@@ -181,7 +188,7 @@ app.get("/api/auth/me", (req, res) => {
 });
 
 app.get("/api/settings", async (req, res) => {
-    const { userId } = activeSession(req).profile;
+    const { userId } = req.user;
     const result = await pgPool.query(
         "SELECT student_code, email, user_name, profile_image FROM public.users WHERE user_id = $1", [userId]
     );
@@ -194,15 +201,25 @@ app.put("/api/settings/profile", async (req, res) => {
     if (typeof name !== "string" || name.trim().length > 100) {
         return res.status(400).json({ message: "กรุณาตรวจชื่อที่แสดง" });
     }
-    const { userId } = activeSession(req).profile;
+    const { userId } = req.user;
+    const cleanImage = typeof profileImage === "string" && profileImage.trim() !== "" ? profileImage.trim() : null;
+    if (cleanImage !== null && !reviewRoutes.isValidDataImage(cleanImage)) {
+        const currentRow = await pgPool.query("SELECT profile_image FROM public.users WHERE user_id = $1", [userId]);
+        const existingImage = currentRow.rows[0]?.profile_image || null;
+        if (cleanImage !== existingImage) {
+            return res.status(400).json({ message: "รูปโปรไฟล์ต้องเป็นไฟล์รูปภาพ (JPG, PNG, WEBP, GIF) ขนาดไม่เกิน 5MB" });
+        }
+    }
     const userName = name.trim() || null;
     const result = await pgPool.query(
-    "UPDATE public.users SET user_name = $1, profile_image = $2 WHERE user_id = $3", [userName, profileImage || null, userId]);
+        "UPDATE public.users SET user_name = $1, profile_image = $2 WHERE user_id = $3",
+        [userName, cleanImage, userId]
+    );
     if (!result.rowCount) return res.sendStatus(401);
     for (const session of sessions.values()) {
         if (session.profile.userId === userId) {
             session.profile.userName = userName;
-            session.profile.profileImage = profileImage || null;
+            session.profile.profileImage = cleanImage;
         }
     }
 
@@ -230,7 +247,7 @@ app.put("/api/settings/password", async (req, res) => {
         !/[a-z]/i.test(replacement) || !/[0-9]/.test(replacement) || current === replacement) {
         return res.status(400).json({ message: "ตรวจรหัสผ่านใหม่ตามเงื่อนไขบนฟอร์ม" });
     }
-    const { userId } = activeSession(req).profile;
+    const { userId } = req.user;
     const result = await pgPool.query("SELECT password_hash FROM public.users WHERE user_id = $1", [userId]);
     const previous = result.rows[0]?.password_hash;
     if (!previous || !await matchesPassword(current, previous)) {
@@ -254,7 +271,6 @@ app.use("/api/settings", (error, req, res, next) => {
 
 // npm install nodemailer ก่อน)
 const nodemailer = require("nodemailer");
-const otps = new Map();
 
 const mailer = process.env.GMAIL_USER
     ? nodemailer.createTransport({
@@ -297,13 +313,20 @@ app.post("/api/auth/reset", async (req, res) => {
             "SELECT user_id FROM public.users WHERE student_code = $1", [studentId]
         );
         const entry = rows[0] && otps.get(rows[0].user_id);
-        if (!entry || Date.now() > entry.expires || entry.tries >= 5 || String(otp) !== entry.code) {
+        const otpInput = Buffer.from(String(otp || "").trim());
+        const otpExpected = Buffer.from(entry?.code || "000000");
+        const otpMatched = Boolean(entry) && otpInput.length === otpExpected.length && timingSafeEqual(otpInput, otpExpected);
+        if (!entry || Date.now() > entry.expires || entry.tries >= 5 || !otpMatched) {
             if (entry) entry.tries++;
             return res.status(400).json({ message: "OTP ไม่ถูกต้องหรือหมดอายุ" });
         }
         otps.delete(rows[0].user_id);
         await pgPool.query("UPDATE public.users SET password_hash = $1 WHERE user_id = $2",
             [await hashPassword(replacement), rows[0].user_id]);
+        // ยกเลิก Session เก่าทั้งหมดของบัญชีนี้ทันทีหลังรีเซ็ตรหัสผ่าน
+        for (const [key, session] of sessions) {
+            if (session.profile.userId === rows[0].user_id) sessions.delete(key);
+        }
         return res.sendStatus(204);
     } catch (error) {
         console.error("reset failed:", error.message);
@@ -330,7 +353,7 @@ mongoose
 app.get("/api/me/reviews", async (req, res) => {
     try {
         const reviews = await InternshipReview.find({ user_id: req.user.userId })
-            .select("_id review_id company_name job_name work_mode daily_pay description is_anonymous created_at author_name skills rating_culture rating_workload rating_mentor interview_questions.question_no comments.comment_no likes pros cons bookmarked_by.user_id")
+            .select("_id review_id user_id company_name job_name work_mode daily_pay description is_anonymous created_at author_name skills rating_culture rating_workload rating_mentor interview_questions.question_no comments.comment_no likes pros cons upvoted_by bookmarked_by.user_id")
             .sort({ created_at: -1, _id: -1 }).lean();
         for (const review of reviews) {
             review.bookmarked_by = review.bookmarked_by?.filter(entry => entry.user_id === req.user.userId) || [];
@@ -356,9 +379,14 @@ const editableReviewFields = [
 
 app.get("/api/me/reviews/:id", async (req, res) => {
     if (!/^[a-f0-9]{24}$/i.test(req.params.id)) return res.sendStatus(404);
-    const review = await InternshipReview.findOne({ _id: req.params.id, user_id: req.user.userId })
-        .select(editableReviewFields.join(" ")).lean();
-    return review ? res.json(review) : res.sendStatus(404);
+    try {
+        const review = await InternshipReview.findOne({ _id: req.params.id, user_id: req.user.userId })
+            .select(editableReviewFields.join(" ")).lean();
+        return review ? res.json(review) : res.sendStatus(404);
+    } catch (error) {
+        console.error({ event: "get_my_review_failed", type: error.name });
+        return res.status(500).json({ message: "โหลดข้อมูลรีวิวเพื่อแก้ไขไม่ได้" });
+    }
 });
 
 app.patch("/api/me/reviews/:id", async (req, res) => {
@@ -366,16 +394,103 @@ app.patch("/api/me/reviews/:id", async (req, res) => {
     const changes = Object.fromEntries(editableReviewFields.filter(key => Object.hasOwn(req.body || {}, key))
         .map(key => [key, req.body[key]]));
     if (!Object.keys(changes).length) return res.sendStatus(400);
-    const result = await InternshipReview.updateOne(
-        { _id: req.params.id, user_id: req.user.userId }, { $set: changes }, { runValidators: true }
-    );
-    return res.sendStatus(result.matchedCount ? 204 : 404);
+
+    try {
+        if (Object.hasOwn(changes, "work_mode")) {
+            const wm = String(changes.work_mode || "").trim();
+            if (!reviewRoutes.ALLOWED_WORK_MODES.has(wm)) {
+                return res.status(400).json({ message: "รูปแบบการทำงานต้องเป็น On-site, Hybrid หรือ Remote เท่านั้น" });
+            }
+            changes.work_mode = wm;
+        }
+        if (Object.hasOwn(changes, "daily_pay")) {
+            const dp = String(changes.daily_pay ?? "").trim();
+            if (dp !== "" && !/^\d+$/.test(dp)) {
+                return res.status(400).json({ message: "ค่าตอบแทนต่อวันต้องเป็นตัวเลขจำนวนเต็มที่ไม่ติดลบ" });
+            }
+            changes.daily_pay = dp;
+        }
+        for (const rKey of ["rating_culture", "rating_workload", "rating_mentor"]) {
+            if (Object.hasOwn(changes, rKey)) {
+                const v = Number(changes[rKey]);
+                if (!Number.isInteger(v) || v < 1 || v > 5) {
+                    return res.status(400).json({ message: "คะแนนดาวต้องเป็นจำนวนเต็มระหว่าง 1 ถึง 5" });
+                }
+                changes[rKey] = v;
+            }
+        }
+        for (const textKey of ["company_name", "job_name", "industry_type", "description", "pros", "cons"]) {
+            if (Object.hasOwn(changes, textKey)) {
+                const cleaned = String(changes[textKey] || "").trim();
+                if (!cleaned) {
+                    return res.status(400).json({ message: "กรุณากรอกข้อมูลสำคัญให้ครบถ้วน" });
+                }
+                changes[textKey] = cleaned;
+            }
+        }
+        if (Object.hasOwn(changes, "interview_questions")) {
+            changes.interview_questions = reviewRoutes.normalizeInterviewQuestions(changes.interview_questions);
+        }
+        if (Object.hasOwn(changes, "images")) {
+            const existingDoc = await InternshipReview.findOne(
+                { _id: req.params.id, user_id: req.user.userId },
+                { images: 1 }
+            ).lean();
+            if (!existingDoc) return res.sendStatus(404);
+            const existingImgSet = new Set((existingDoc.images || []).map((item) => item?.image).filter(Boolean));
+            const imageResult = reviewRoutes.normalizeReviewImages(changes.images, null, existingImgSet);
+            if (imageResult.error) {
+                return res.status(400).json({ message: imageResult.error });
+            }
+            changes.images = imageResult.images;
+        }
+        if (Object.hasOwn(changes, "company_name")) {
+            const resolvedCompany = await reviewRoutes.resolveCompany(changes.company_name, changes.industry_type);
+            changes.company_id = resolvedCompany.company_id;
+            changes.company_name = resolvedCompany.company_name || changes.company_name;
+            if (resolvedCompany.industry_type && !changes.industry_type) {
+                changes.industry_type = resolvedCompany.industry_type;
+            }
+        }
+        if (Object.hasOwn(changes, "job_name")) {
+            const resolvedJob = await reviewRoutes.resolveJobRole(changes.job_name);
+            changes.job_id = resolvedJob.job_id;
+            changes.job_name = resolvedJob.job_name || changes.job_name;
+        }
+        if (Object.hasOwn(changes, "skills")) {
+            const resolvedSkills = await reviewRoutes.resolveTechSkills(changes.skills);
+            if (resolvedSkills.skills.length === 0) {
+                return res.status(400).json({ message: "กรุณาระบุทักษะอย่างน้อย 1 ทักษะ" });
+            }
+            changes.skill_ids = resolvedSkills.skill_ids;
+            changes.skills = resolvedSkills.skills;
+        }
+        if (Object.hasOwn(changes, "is_anonymous")) {
+            changes.is_anonymous = Boolean(changes.is_anonymous);
+            changes.author_name = changes.is_anonymous
+                ? "ผู้ไม่ประสงค์ออกนาม"
+                : (req.user.userName || "สมาชิก Internsight");
+        }
+
+        const result = await InternshipReview.updateOne(
+            { _id: req.params.id, user_id: req.user.userId }, { $set: changes }, { runValidators: true }
+        );
+        return res.sendStatus(result.matchedCount ? 204 : 404);
+    } catch (error) {
+        console.error({ event: "update_review_failed", type: error.name, message: error.message });
+        return res.status(500).json({ message: "อัปเดตรีวิวไม่ได้" });
+    }
 });
 
 app.delete("/api/me/reviews/:id", async (req, res) => {
     if (!/^[a-f0-9]{24}$/i.test(req.params.id)) return res.sendStatus(404);
-    const result = await InternshipReview.deleteOne({ _id: req.params.id, user_id: req.user.userId });
-    return res.sendStatus(result.deletedCount ? 204 : 404);
+    try {
+        const result = await InternshipReview.deleteOne({ _id: req.params.id, user_id: req.user.userId });
+        return res.sendStatus(result.deletedCount ? 204 : 404);
+    } catch (error) {
+        console.error({ event: "delete_review_failed", type: error.name });
+        return res.status(500).json({ message: "ลบรีวิวไม่ได้ กรุณาลองใหม่อีกครั้ง" });
+    }
 });
 
 // ดูโปรไฟล์สาธารณะและรีวิวของสมาชิกตาม user_id (ซ่อนรีวิวที่เปิดโหมดไม่ระบุตัวตนหากไม่ใช่เจ้าของ)
@@ -428,8 +543,16 @@ app.get("/api/users/:userId/profile", async (req, res) => {
 });
 
 app.locals.pgPool = pgPool;
-const reviewRoutes = require("./routes/reviewRoutes");
 app.use("/api/reviews", reviewRoutes);
+
+// ป้องกันไม่ให้ Express ส่ง HTML Stack Trace หลุดกลับไปที่ Client บนเส้นทาง /api
+app.use("/api", (error, req, res, next) => {
+    console.error({ event: "api_unhandled_error", path: req.path, type: error?.name, code: error?.code });
+    if (error?.type === "entity.too.large") {
+        return res.status(413).json({ message: "ขนาดข้อมูลหรือรูปภาพใหญ่เกินที่ระบบรองรับ" });
+    }
+    return res.status(500).json({ message: "เกิดข้อผิดพลาดภายในระบบ กรุณาลองใหม่อีกครั้ง" });
+});
 
 // เริ่มรัน Server
 app.listen(PORT, () => {
